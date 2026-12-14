@@ -11,7 +11,6 @@ static s32 rd32(SaveCtx *ctx, u32 off) { s32 v; memcpy(&v, ctx->plain + off, 4);
 static void wr32(SaveCtx *ctx, u32 off, s32 v) { memcpy(ctx->plain + off, &v, 4); }
 static s16 rd16(SaveCtx *ctx, u32 off) { s16 v; memcpy(&v, ctx->plain + off, 2); return v; }
 static void wr16(SaveCtx *ctx, u32 off, s16 v) { memcpy(ctx->plain + off, &v, 2); }
-static void struct_pack16(u8 *p, u32 off, u16 v) { memcpy(p + off, &v, 2); }
 static int name_asc_cmp(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
 
 #define PICK_MAX 4096
@@ -156,8 +155,14 @@ void sdlink_unlock(SaveCtx *ctx)
     snprintf(msg, sizeof(msg), "%s?\n\nUndo only via backup restore.", g->unlock_label);
     if (!ui_dialog("unlock", msg, false)) return;
     ui_header();
-    for (int i = 0; i < g->unlock_n; i++)
-        memcpy(ctx->plain + g->unlock[i].offset, g->unlock[i].data, g->unlock[i].len);
+    for (int i = 0; i < g->unlock_n; i++) {
+        u32 off = g->unlock[i].offset;
+        /* 0x9000 and 0x902F are flag bitfields: OR keeps flags the player already earned */
+        if (off == 0x9000 || off == 0x902F)
+            for (u32 b = 0; b < g->unlock[i].len; b++) ctx->plain[off + b] |= g->unlock[i].data[b];
+        else
+            memcpy(ctx->plain + off, g->unlock[i].data, g->unlock[i].len);
+    }
     apply_changes(ctx);
 }
 
@@ -186,14 +191,30 @@ static void read_name(SaveCtx *ctx, u32 off, char *out, size_t outsz)
     read_name_buf(ctx->plain, off, out, outsz);
 }
 
-static void write_name(SaveCtx *ctx, u32 off, const char *name)
+/* keyboard prefill: NULL for JP names, whose display text is '?'-mangled */
+static const char *name_prefill(SaveCtx *ctx, u32 off, u32 field, const char *shown)
 {
-    memset(ctx->plain + off, 0, NAME_FIELD_LEN);
+    for (u32 i = 0; i < field && ctx->plain[off + i]; i++)
+        if (ctx->plain[off + i] >= 0x80) return NULL;
+    return shown;
+}
+
+/* writes nothing and returns false when the raw field already holds name */
+static bool write_name(SaveCtx *ctx, u32 off, u32 field, const char *name)
+{
+    u8 *p = ctx->plain + off;
     size_t l = strlen(name);
-    if (l > NAME_FIELD_LEN - 2) l = NAME_FIELD_LEN - 2;
-    memcpy(ctx->plain + off, name, l);
-    ctx->plain[off + l] = 0x00;
-    ctx->plain[off + l + 1] = 0x88;
+    if (l > field - 2) l = field - 2;
+    u32 old = 0;
+    while (old < field && p[old]) old++;
+    if (old == l && !memcmp(p, name, l)) return false;
+    /* clear the old name and its 00 88 tail only; later bytes are not ours */
+    u32 clr = old + 1;
+    if (clr < field && p[clr] == 0x88) clr++;
+    memset(p, 0, clr < field ? clr : field);
+    memcpy(p, name, l);
+    p[l + 1] = 0x88;
+    return true;
 }
 
 enum { F_NAME, F_TEAM, F_TIME, F_PRESTIGE, F_FRIEND, F_COIN0 };
@@ -304,10 +325,12 @@ void saveinfo_editor(SaveCtx *ctx)
         char text[32];
         switch (fields[pick]) {
         case F_NAME:
-            if (!delta && ui_text("Player name", name, text, 22)) { write_name(ctx, g->name_off, text); modified = true; }
+            if (!delta && ui_text("Player name", name_prefill(ctx, g->name_off, NAME_FIELD_LEN, name), text, 22)
+                && write_name(ctx, g->name_off, NAME_FIELD_LEN, text)) modified = true;
             break;
         case F_TEAM:
-            if (!delta && ui_text("Team name", team, text, 22)) { write_name(ctx, g->team_off, text); modified = true; }
+            if (!delta && ui_text("Team name", name_prefill(ctx, g->team_off, NAME_FIELD_LEN, team), text, 22)
+                && write_name(ctx, g->team_off, NAME_FIELD_LEN, text)) modified = true;
             break;
         case F_TIME:
             v = secs / 3600 + delta;
@@ -1206,9 +1229,9 @@ void player_editor(SaveCtx *ctx)
         return;
     }
 
-    static u32 blocks[337];
-    static char labels[337][48];
-    const char *lines[337];
+    static u32 blocks[3 + 336];
+    static char labels[3 + 336][48];
+    const char *lines[3 + 336];
     int cursor = 0;
 
     u32 region = (u32)g->pmax * g->pblock;
@@ -1248,6 +1271,22 @@ void player_editor(SaveCtx *ctx)
         if (pick < 0) break;
         cursor = pick;
         if (delta == 2 && pick >= 3) {
+            int k = (int)((blocks[pick] - g->pdata_off) / g->pblock);
+            if (k != count - 1) {
+                /* shortcut: only the last block can go; dismissing others needs
+                 * renumbering every index reference, verify on hardware first */
+                ui_header();
+                ui_notice("Only the last recruited player can be\ndismissed (roster indexes would shift).", false);
+                continue;
+            }
+            bool equipped = false;
+            for (int s = 0; s < 4; s++)
+                if (rd32(ctx, blocks[pick] + g->p_equip_off + (u32)s * 4)) equipped = true;
+            if (equipped) {
+                ui_header();
+                ui_notice("Unequip this player first.", false);
+                continue;
+            }
             u32 id;
             memcpy(&id, ctx->plain + blocks[pick] + g->p_id_off, 4);
             const PlayerInfo *pi = player_info(g, id);
@@ -1330,26 +1369,6 @@ static const ItemInfo *item_info(const GameDef *g, u32 id)
 
 
 
-/* highest inventory index across all three groups */
-static int max_item_index(SaveCtx *ctx)
-{
-    const GameDef *g = ctx->game;
-    int mx = 0;
-    for (int grp = 0; grp < 3; grp++) {
-        u32 base = (grp == 0) ? g->g1_off : (grp == 1) ? g->g2_off : g->g3_off;
-        u32 stride = (grp == 0) ? 12 : (grp == 1) ? 16 : 8;
-        int cnt = (grp == 0) ? g->g1_n : (grp == 1) ? g->g2_n : g->g3_n;
-        for (int i = 0; i < cnt; i++) {
-            u32 id;
-            memcpy(&id, ctx->plain + base + (u32)i * stride + 4, 4);
-            if (!id) continue;
-            int idx = rd32(ctx, base + (u32)i * stride);
-            if (idx > mx) mx = idx;
-        }
-    }
-    return mx;
-}
-
 static bool item_owned(SaveCtx *ctx, u32 id)
 {
     const GameDef *g = ctx->game;
@@ -1366,39 +1385,77 @@ static bool item_owned(SaveCtx *ctx, u32 id)
     return false;
 }
 
-/* add an item to the group matching its category; returns false if full */
-static bool item_add(SaveCtx *ctx, const ItemInfo *ii, int qty)
+static void item_group(const GameDef *g, int grp, u32 *base, u32 *stride, int *cnt)
 {
-    const GameDef *g = ctx->game;
-    int grp = (ii->cat == 1) ? 0 : (ii->cat == 2) ? 1 : 2;
-    u32 base = (grp == 0) ? g->g1_off : (grp == 1) ? g->g2_off : g->g3_off;
-    u32 stride = (grp == 0) ? 12 : (grp == 1) ? 16 : 8;
-    int cnt = (grp == 0) ? g->g1_n : (grp == 1) ? g->g2_n : g->g3_n;
-    for (int i = 0; i < cnt; i++) {
-        u32 e = base + (u32)i * stride;
-        u32 id;
-        memcpy(&id, ctx->plain + e + 4, 4);
-        if (id) continue;
-        wr32(ctx, e, max_item_index(ctx) + 1);
-        memcpy(ctx->plain + e + 4, &ii->id, 4);
-        if (grp != 2) wr32(ctx, e + 8, qty);
-        if (grp == 1) wr32(ctx, e + 12, 0);
-        return true;
-    }
-    return false;
+    *base = (grp == 0) ? g->g1_off : (grp == 1) ? g->g2_off : g->g3_off;
+    *stride = (grp == 0) ? 12 : (grp == 1) ? 16 : 8;
+    *cnt = (grp == 0) ? g->g1_n : (grp == 1) ? g->g2_n : g->g3_n;
 }
 
-/* remove entry k of a group and compact the array like the PC editor does */
-static void item_remove(SaveCtx *ctx, int grp, int k)
+/* last used slot of a group, -1 if empty (real saves keep groups contiguous) */
+static int item_last_slot(SaveCtx *ctx, int grp)
+{
+    u32 base, stride;
+    int cnt;
+    item_group(ctx->game, grp, &base, &stride, &cnt);
+    for (int i = cnt - 1; i >= 0; i--)
+        if (rd32(ctx, base + (u32)i * stride + 4)) return i;
+    return -1;
+}
+
+/* Real saves keep Index & 0xFFFF == group base (0x0000/0x1000/0x2000) + slot,
+ * the high half counting up per group: append after the group's last entry,
+ * as the reference editor does. Returns false if the group is full. */
+static bool item_add(SaveCtx *ctx, const ItemInfo *ii, int qty)
+{
+    int grp = (ii->cat == 1) ? 0 : (ii->cat == 2) ? 1 : 2;
+    u32 base, stride;
+    int cnt;
+    item_group(ctx->game, grp, &base, &stride, &cnt);
+    int last = item_last_slot(ctx, grp);
+    int slot = last + 1;
+    if (slot >= cnt) return false;
+    u32 hi = (last < 0) ? 1 : (((u32)rd32(ctx, base + (u32)last * stride) >> 16) + 1) & 0xFFFF;
+    u32 e = base + (u32)slot * stride;
+    memset(ctx->plain + e, 0, stride);
+    wr32(ctx, e, (s32)(hi << 16 | ((u32)grp * 0x1000 + (u32)slot)));
+    memcpy(ctx->plain + e + 4, &ii->id, 4);
+    if (grp != 2) wr32(ctx, e + 8, qty);
+    return true;
+}
+
+/* NULL if entry k of grp can go, else why not: only a group's last entry
+ * (no index shifts) and only when no equipment or team slot refers to it */
+static const char *item_remove_refusal(SaveCtx *ctx, int grp, int k)
 {
     const GameDef *g = ctx->game;
-    u32 base = (grp == 0) ? g->g1_off : (grp == 1) ? g->g2_off : g->g3_off;
-    u32 stride = (grp == 0) ? 12 : (grp == 1) ? 16 : 8;
-    int cnt = (grp == 0) ? g->g1_n : (grp == 1) ? g->g2_n : g->g3_n;
-    memmove(ctx->plain + base + (u32)k * stride,
-            ctx->plain + base + (u32)(k + 1) * stride,
-            (size_t)(cnt - 1 - k) * stride);
-    memset(ctx->plain + base + (u32)(cnt - 1) * stride, 0, stride);
+    u32 base, stride;
+    int cnt;
+    item_group(g, grp, &base, &stride, &cnt);
+    if (k != item_last_slot(ctx, grp))
+        return "Only the newest item of its group can\nbe removed (others would shift indexes).";
+    s32 idx = rd32(ctx, base + (u32)k * stride);
+    if (g->pmax && g->p_equip_off)
+        for (int b = 0; b < g->pmax; b++) {
+            u32 blk = g->pdata_off + (u32)b * g->pblock;
+            if (!rd32(ctx, blk + g->p_id_off)) continue;
+            for (int s = 0; s < 4; s++)
+                if (rd32(ctx, blk + g->p_equip_off + (u32)s * 4) == idx)
+                    return "A player has this item equipped:\nunequip it first.";
+        }
+    for (int t = 0; t < g->t_count; t++)
+        for (int s = 0; s < 4; s++)
+            if (rd32(ctx, g->t_info + (u32)t * g->t_info_str + (u32)s * 4) == idx)
+                return "A custom team uses this item:\nchange the team first.";
+    return NULL;
+}
+
+static void item_remove(SaveCtx *ctx, int grp, int k)
+{
+    u32 base, stride;
+    int cnt;
+    item_group(ctx->game, grp, &base, &stride, &cnt);
+    memset(ctx->plain + base + (u32)k * stride, 0, stride);
 }
 
 /* picker over the item DB restricted to one subcategory; browse first,
@@ -1520,12 +1577,19 @@ static void inventory_items(SaveCtx *ctx, int sub)
             continue;
         }
         if (delta == 2) {
+            const char *why = item_remove_refusal(ctx, slot_grp[pick], slot_i[pick]);
+            if (why) {
+                ui_header();
+                ui_notice(why, false);
+                continue;
+            }
             char msg[96];
             snprintf(msg, sizeof(msg), "Remove this item from the save?\n\n%.40s", lines[pick] + 4);
             if (ui_dialog("remove", msg, true))
                 item_remove(ctx, slot_grp[pick], slot_i[pick]);
             continue;
         }
+        if (delta == 3) continue;
         if (!qty_offs[pick]) {
             if (!delta) {
                 ui_header();
@@ -1666,9 +1730,6 @@ void inventory_editor(SaveCtx *ctx)
         return;
     }
 
-    ui_header();
-    /* Galaxy: editing is safe now - apply_changes disarms the checksum on
-     * commit. No scary gate needed. */
 
     u32 snap_start = g->g1_off;
     u32 snap_len = inv_end - snap_start;
@@ -2006,11 +2067,10 @@ static void bank_restore(SaveCtx *ctx, const TeamBankFile *f, int t)
     }
     if (g->t_name && f->name[0]) {
         u32 off = g->t_name + (u32)t * g->t_name_str;
-        memset(ctx->plain + off, 0, g->t_name_str);
-        size_t l = strlen(f->name);
-        if (l > g->t_name_str - 2) l = g->t_name_str - 2;
-        memcpy(ctx->plain + off, f->name, l);
-        ctx->plain[off + l + 1] = 0x88;
+        char cur[sizeof(f->name)];
+        read_name_buf(ctx->plain, off, cur, sizeof(cur));
+        /* banked names are display text: equal means same name (JP ones are '?'-mangled) */
+        if (strcmp(cur, f->name)) write_name(ctx, off, g->t_name_str, f->name);
     }
     ui_header();
     char msg[96];
@@ -2145,13 +2205,8 @@ static void team_edit(SaveCtx *ctx, int t)
         if (nameoff && pick == 0) {
             if (delta) continue;
             char text[24];
-            if (ui_text("Team name", tname, text, 22)) {
-                memset(ctx->plain + nameoff, 0, g->t_name_str);
-                size_t l = strlen(text);
-                if (l > g->t_name_str - 2) l = g->t_name_str - 2;
-                memcpy(ctx->plain + nameoff, text, l);
-                ctx->plain[nameoff + l + 1] = 0x88;
-            }
+            if (ui_text("Team name", name_prefill(ctx, nameoff, g->t_name_str, tname), text, 22))
+                write_name(ctx, nameoff, g->t_name_str, text);
         } else if (pick < base + 4) {
             int s = pick - base;
             if (delta == 2) { wr32(ctx, info + (u32)s * 4, 0); continue; }
@@ -2431,38 +2486,38 @@ bool apply_changes(SaveCtx *ctx)
     }
     bool players_touched = memcmp(old + g->pdata_off, ctx->plain + g->pdata_off,
                                   (size_t)g->pmax * g->pblock) != 0;
-    free(old);
     if (other) remit("unlock/other flags: %lu byte(s)", (unsigned long)other);
     if (rl_over) remit("...and %d more (see log.txt)", rl_over);
     if (players_touched) remit("(GP/TP approx below Lv 99)");
 
-    /* Galaxy: disarm the inventory checksum so the edit is accepted.
-     * 0x8F62 = enable flag (0x06BA off / 0x08B9 on); zero the two copies. */
-    if (g->csum_flag) {
-        struct_pack16(ctx->plain, g->csum_flag, 0x06BA);
-        struct_pack16(ctx->plain, g->csum_a, 0x0000);
-        struct_pack16(ctx->plain, g->csum_b, 0x0000);
-        remit("(inventory checksum disarmed)");
-    }
-
     const char *lines[64];
     for (int i = 0; i < rl_n; i++) lines[i] = rl[i];
+    bool ok = false;
+    u32 inv_len = (g->g3_off + (u32)g->g3_n * 8 > g->g2_off + (u32)g->g2_n * 16
+                   ? g->g3_off + (u32)g->g3_n * 8 : g->g2_off + (u32)g->g2_n * 16) - g->g1_off;
+    bool galaxy_items = g->csum_flag && memcmp(old + g->g1_off, ctx->plain + g->g1_off, inv_len);
     if (ui_list("Commit? A = yes, B = cancel", lines, rl_n, 0) < 0) {
         logline("commit cancelled");
-        return false;
+    } else if (galaxy_items && !ui_dialog("commit anyway",
+                   "EXPERIMENTAL on Galaxy: item edits.\nThe game may reject the save if its\nchecksum covers the inventory.\n\nIESM backs up the save first. If the game\nsays the save is corrupted: IESM >\nBackups > newest > Restore.", true)) {
+        logline("galaxy item commit declined");
+    } else {
+        if (galaxy_items) logline("galaxy item edits committed (experimental)");
+        ui_header();
+        printf("\n Backing up original save to SD...\n");
+        if (!backup_save(ctx, NULL)) {
+            ui_notice("Backup FAILED, save untouched.", false);
+        } else if (commit_plain(ctx)) {
+            logline("committed OK");
+            ui_notice("Saved and committed.", true);
+            ok = true;
+        } else {
+            ui_notice("WRITE FAILED. Backup is on SD.", false);
+        }
     }
-
-    ui_header();
-    printf("\n Backing up original save to SD...\n");
-    if (!backup_save(ctx, NULL)) {
-        ui_notice("Backup FAILED, save untouched.", false);
-        return false;
-    }
-    if (commit_plain(ctx)) {
-        logline("committed OK");
-        ui_notice("Saved and committed.", true);
-        return true;
-    }
-    ui_notice("WRITE FAILED. Backup is on SD.", false);
-    return false;
+    /* nothing staged may survive a cancel or failure: a later, unrelated
+     * commit would otherwise write it silently */
+    if (!ok) memcpy(ctx->plain, old, ctx->size);
+    free(old);
+    return ok;
 }

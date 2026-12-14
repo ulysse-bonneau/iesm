@@ -148,3 +148,28 @@ inventory is view-only-with-warning, and item duplication is delegated to AR
 cheats (which route through the game's own save path). Kept: gen_unlock.py
 still excludes the donor-checksum bytes at 0x8F62/0x8F6A so the SD-Link unlock
 never arms validation.
+
+
+## Audit fixes (v0.16.0)
+
+- Galaxy: the v0.15.7 checksum "disarm" (write 0x06BA to the 0x8F62 enable flag,
+  zero 0x8F6A/0x9F16 on every commit) is removed: it is not what made item edits
+  work, and zeroing still corrupts (see v0.15.6). Galaxy item edits stay allowed but
+  are experimental: one warning at commit, after the automatic backup reminder.
+- Item index scheme, measured on 7 Galaxy samples: groups are contiguous and
+  Index & 0xFFFF == group base (0x0000/0x1000/0x2000) + slot, the high half
+  counting up per group. Adding appends after the group's last entry with high
+  half = last high + 1 (as the reference editor does); the old code used
+  max(all groups) + 1. Removing is limited to a group's last entry with no
+  equipment or team reference, since compaction shifted every later index and
+  left those references dangling.
+- Dismiss: only the last roster block, and only if nothing is equipped, since a
+  roster Index's low 16 bits are its block slot.
+- A cancelled or failed commit restores the whole working buffer from the last
+  committed save, so staged edits cannot ride along with a later commit.
+- Restore/import refuses a file whose size differs from the save or whose CRC is bad.
+- SD-Link unlock ORs the flag bitfields at 0x9000 and 0x902F instead of overwriting
+  them, keeping flags the player already earned.
+- Names: JP names (shown as `?`) are not prefilled in the keyboard, an unchanged
+  name is never rewritten (raw bytes compared), and a rewrite clears only the old
+  name and its `00 88` tail, not the whole 32-byte field.

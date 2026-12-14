@@ -24,7 +24,7 @@ A `.3dsx` for Homebrew Launcher is on the release page too. Once installed, use
 - **Secret link** level 0–3 (Galaxy/CS) or link unlock (GO), with the game's own guards.
 - **SD-Link unlock**: data download + QR + GO/Chrono Stones link rewards.
 - **Players**: level, GP/TP, freedom, invested stats (with the real seesaw rules on
-  GO/CS), moves, avatars/totems, equipment, flags; recruit / replace / dismiss;
+  GO/CS), moves, avatars/totems, equipment, flags; recruit / replace / dismiss (last recruited, unequipped player only);
   a per-player **bank** on SD.
 - **Teams**: coach/formation/kit/emblem, roster, kit numbers, position swap; a **team
   bank** on SD that restores across saves by stable IDs.
@@ -34,23 +34,27 @@ A `.3dsx` for Homebrew Launcher is on the release page too. Once installed, use
   sorted per game under `sd:/IESM/<game>/`. Advanced submenu has debug diff/checksum tools.
 - Two-screen UI; a running log on the bottom screen and in `sd:/IESM/log.txt`.
 
-## Galaxy inventory editing is unsafe — use AR cheats instead
+## Galaxy inventory editing is experimental
 
 Galaxy guards its counter+inventory region with a custom Level-5 checksum (a
 `FE FF`-tagged u16 pair at `0x8F6A`/`0x9F16`, plus related fields). IESM can't
 reproduce it — every standard CRC16/CRC32/sum/Fletcher/word-hash was ruled out
 against real samples, and the game's executable contains no CRC table, so it's a
-bespoke bitwise routine. **Committing inventory quantity edits corrupts Galaxy
-saves.** The reference desktop editor has the identical limitation (its issue #14).
+bespoke bitwise routine. **Inventory edits may make the game reject a Galaxy
+save.** The reference desktop editor has the identical limitation (its issue #14).
 
-To duplicate items, use **AR cheat codes** via Checkpoint or Luma's Rosalina cheat
+The safest way to duplicate items is **AR cheat codes** via Checkpoint or Luma's Rosalina cheat
 menu (e.g. "All items ×99"). Cheats patch live RAM and the *game* writes the save,
-so the checksum is always valid. If a ×99 cheat inflates your PalPack cards, note
-that IESM can't safely trim them either — do it in-game.
+so the checksum is always valid.
 
-IESM keeps the inventory **viewer** (browse what you own, by category) but warns
-before any edit. Everything else IESM writes — secret link, players, teams, save
-info, records, banks — lives outside this region and is safe.
+Since v0.16.0 IESM edits items again, following the game's own index scheme:
+quantities change in place, a new item goes after the last entry of its group,
+and only a group's newest item can be removed, once nothing equips or uses it. On
+Galaxy these edits are **experimental**: the commit screen warns that the game may
+reject the save if its checksum covers the inventory. The automatic backup taken
+before every commit is the way back (Backups, newest, Restore). Everything else
+IESM writes (secret link, players, teams, save info, records, banks) lives outside
+this region.
 
 Recovery: if a save shows "corrupted", restore the **newest** backup first — the
 save carries an anti-rollback counter and older backups can be rejected.

@@ -150,6 +150,13 @@ static bool restore_from_path(SaveCtx *ctx, const char *full)
     bool rok = fread(buf, 1, size, in) == (size_t)size;
     fclose(in);
     if (!rok || size < 0x1000) { free(buf); return false; }
+    u32 stored;
+    memcpy(&stored, buf + size - 8, 4);
+    if ((u32)size != ctx->size || stored != ie_crc32(buf, (u32)size - 8)) {
+        logline("restore refused: %s has size %ld (save %lu) or a bad CRC", full, size, (unsigned long)ctx->size);
+        free(buf);
+        return false;
+    }
 
     logline("restoring %s (%ld b) into %s", full, size, ctx->filepath);
     const char *self = ctx->filepath[0] == '/' ? ctx->filepath + 1 : ctx->filepath;
