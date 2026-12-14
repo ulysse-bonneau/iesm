@@ -82,3 +82,63 @@ uint32_t ie_crc32(const uint8_t *buf, uint32_t len)
     }
     return ~c;
 }
+
+/* Ignored tag bytes (header u16 of sections 1/2, footer u16 of F2, 1, 2, F3, F1):
+ * the game's section readers check only the FFFE/FEFF magic, id and size. */
+static const uint32_t galaxy_free[14] = {
+    0x8F6A, 0x8F6B, 0x9F16, 0x9F17, 0x8F5E, 0x8F5F, 0x9F12,
+    0x9F13, 0xA382, 0xA383, 0x2F146, 0x2F147, 0x2F14A, 0x2F14B
+};
+
+int galaxy_fix_checksum(uint8_t *buf, uint32_t len)
+{
+    uint32_t n = len - 8, want, base, eff[112], combo[112][4], need, flips[4] = {0};
+    int nrows = 0;
+    if (len < 0x2F14C + 8) return -1;
+    memcpy(&want, buf + n, 4);
+    base = ie_crc32(buf, n);
+    if (base == want) return 0;
+    /* CRC is affine over GF(2): reduce each free bit's effect into an echelon basis */
+    for (int j = 0; j < 112; j++) {
+        uint8_t *p = buf + galaxy_free[j / 8], m = 1 << (j % 8);
+        uint32_t e, c[4] = {0};
+        *p ^= m;
+        e = ie_crc32(buf, n) ^ base;
+        *p ^= m;
+        c[j / 32] = 1u << (j % 32);
+        for (int r = 0; r < nrows; r++)
+            if ((e ^ eff[r]) < e) {
+                e ^= eff[r];
+                for (int k = 0; k < 4; k++) c[k] ^= combo[r][k];
+            }
+        if (!e) continue;
+        /* insert keeping eff[] sorted by descending value (distinct top bits) */
+        int r = nrows++;
+        while (r > 0 && eff[r - 1] < e) {
+            eff[r] = eff[r - 1];
+            memcpy(combo[r], combo[r - 1], sizeof combo[r]);
+            r--;
+        }
+        eff[r] = e;
+        memcpy(combo[r], c, sizeof c);
+    }
+    need = base ^ want;
+    for (int r = 0; r < nrows; r++)
+        if ((need ^ eff[r]) < need) {
+            need ^= eff[r];
+            for (int k = 0; k < 4; k++) flips[k] ^= combo[r][k];
+        }
+    if (need) return -1;
+    for (int j = 0; j < 112; j++)
+        if (flips[j / 32] >> (j % 32) & 1) buf[galaxy_free[j / 8]] ^= 1 << (j % 8);
+    return ie_crc32(buf, n) == want ? 0 : -1;
+}
+
+int ie_encode(uint8_t *buf, uint32_t len, int galaxy)
+{
+    ie_xor_body(buf, len);
+    if (galaxy) return galaxy_fix_checksum(buf, len);
+    uint32_t crc = ie_crc32(buf, len - 8);
+    memcpy(buf + len - 8, &crc, 4);
+    return 0;
+}

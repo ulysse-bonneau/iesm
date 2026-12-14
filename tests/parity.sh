@@ -23,4 +23,23 @@ EOF
 "$tmp/drv" "$tmp/plain" "$tmp/c.bin"
 cmp "$tmp/c.bin" "$tmp/py.bin"
 test "$("$tmp/drv" --magic "$tmp/c.bin")" = "40F1"
+
+# Galaxy: on every sample, a qty edit re-encoded by C and Python is byte-identical,
+# keeps the trailer and has a valid CRC
+for s in ../*.bak; do
+    python3 -I - "$tmp" "$s" <<'EOF'
+import sys
+sys.path.insert(0, '../pctool')
+import iesave
+raw = open(sys.argv[2], 'rb').read()
+plain = iesave.decrypt(raw)
+plain[0xA394 + 8] = 42
+open(sys.argv[1] + '/gplain', 'wb').write(plain)
+out = iesave.encrypt(plain, galaxy=True)
+assert out[-8:] == raw[-8:] and iesave.check(out)[0]
+open(sys.argv[1] + '/gpy.bin', 'wb').write(out)
+EOF
+    "$tmp/drv" --galaxy "$tmp/gplain" "$tmp/gc.bin"
+    cmp "$tmp/gc.bin" "$tmp/gpy.bin"
+done
 echo "parity OK"

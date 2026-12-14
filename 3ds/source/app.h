@@ -9,11 +9,12 @@
 #include "avatars_db.h"
 #include "records_db.h"
 
-#define VERSION "v0.16.0"
+#define VERSION "v0.16.1"
 
 #define BACKUP_DIR     "/IESM"
 #define OLD_BACKUP_DIR "/ie-secret-link"
 #define NAME_FIELD_LEN 0x20
+#define GALAXY_MAGIC   0x40F1
 
 typedef enum { LINK_NONE, LINK_LEVEL, LINK_GO_WORD } LinkKind;
 
@@ -42,7 +43,6 @@ typedef struct {
     u32 p_part_off;        /* participation s16, score = +2 */
     u32 p_key_off;         /* GO only: key-player byte (0 = none) */
     bool has_seesaw;       /* GO/CS trade stats at 0 freedom; Galaxy cannot */
-    u32 csum_flag;         /* Galaxy enable flag of the inventory checksum (0 = none); never written: inventory is view-only */
     u32 totem_off;         /* Galaxy only: totem id at block start (0 = none) */
     u32 records_off; int records_n; /* play-record bitfield bytes (0 = unknown) */
     const RecordInfo *rdb; int rdb_count;
@@ -87,6 +87,7 @@ extern FILE *logfp;
 const char *tid_variant(u64 tid); /* "Big Bang"/"Supernova" or NULL */
 void logline(const char *fmt, ...);
 bool commit_plain(SaveCtx *ctx);
+void delete_secure_value(SaveCtx *ctx);
 
 /* ui.c */
 extern PrintConsole topcon, botcon;

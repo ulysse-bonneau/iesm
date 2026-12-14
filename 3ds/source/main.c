@@ -191,13 +191,26 @@ static void unload(SaveCtx *ctx)
     memset(ctx, 0, sizeof(*ctx));
 }
 
+/* Galaxy (and any game that uses it) refuses a save whose trailer differs from
+ * the stored secure value; with no value stored the check is skipped, and the
+ * game sets a new one on its next save. Cartridge copies never check it. */
+void delete_secure_value(SaveCtx *ctx)
+{
+    u8 out;
+    u64 in = ((u64)SECUREVALUE_SLOT_SD << 32) | ((((u32)ctx->tid) >> 8) << 8);
+    Result rc = FSUSER_ControlSecureSave(SECURESAVE_ACTION_DELETE, &in, 8, &out, 1);
+    logline("secure value delete: rc=%08lX", (unsigned long)rc);
+}
+
 bool commit_plain(SaveCtx *ctx)
 {
     u8 *enc = malloc(ctx->size);
     memcpy(enc, ctx->plain, ctx->size);
-    ie_xor_body(enc, ctx->size);
-    u32 crc = ie_crc32(enc, ctx->size - 8);
-    memcpy(enc + ctx->size - 8, &crc, 4);
+    if (ie_encode(enc, ctx->size, ctx->game->magic == GALAXY_MAGIC) != 0) {
+        logline("commit refused: Galaxy checksum fix failed, save untouched");
+        free(enc);
+        return false;
+    }
 
     Handle f;
     bool ok = false;
@@ -211,7 +224,13 @@ bool commit_plain(SaveCtx *ctx)
             ok = R_SUCCEEDED(FSUSER_ControlArchive(ctx->arch, ARCHIVE_ACTION_COMMIT_SAVE_DATA,
                                                    NULL, 0, NULL, 0));
     }
-    if (ok) memcpy(ctx->raw, enc, ctx->size);
+    if (ok) {
+        delete_secure_value(ctx);
+        memcpy(ctx->raw, enc, ctx->size);
+        /* the Galaxy fix changed tag bytes: keep plain equal to what is on disk */
+        memcpy(ctx->plain, enc, ctx->size);
+        ie_xor_body(ctx->plain, ctx->size);
+    }
     free(enc);
     return ok;
 }

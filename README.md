@@ -34,30 +34,20 @@ A `.3dsx` for Homebrew Launcher is on the release page too. Once installed, use
   sorted per game under `sd:/IESM/<game>/`. Advanced submenu has debug diff/checksum tools.
 - Two-screen UI; a running log on the bottom screen and in `sd:/IESM/log.txt`.
 
-## Galaxy inventory editing is experimental
+## Galaxy saves and the secure value
 
-Galaxy guards its counter+inventory region with a custom Level-5 checksum (a
-`FE FF`-tagged u16 pair at `0x8F6A`/`0x9F16`, plus related fields). IESM can't
-reproduce it — every standard CRC16/CRC32/sum/Fletcher/word-hash was ruled out
-against real samples, and the game's executable contains no CRC table, so it's a
-bespoke bitwise routine. **Inventory edits may make the game reject a Galaxy
-save.** The reference desktop editor has the identical limitation (its issue #14).
+Galaxy has no inventory checksum. On save the game stores the file's 8-byte
+trailer (CRC-32 + seed) as the 3DS secure value, and on load (digital copies)
+it rejects a save whose trailer differs. Since v0.16.1 IESM keeps the trailer
+unchanged on every Galaxy commit and adjusts bytes the game never reads so the
+CRC still matches it, then deletes the stored secure value (the game sets a new
+one on its next save). Inventory edits are supported again: quantities change
+in place, a new item goes after the last entry of its group, and only a group's
+newest item can be removed, once nothing equips or uses it. The automatic backup
+taken before every commit is still the way back (Backups, newest, Restore).
 
-The safest way to duplicate items is **AR cheat codes** via Checkpoint or Luma's Rosalina cheat
-menu (e.g. "All items ×99"). Cheats patch live RAM and the *game* writes the save,
-so the checksum is always valid.
-
-Since v0.16.0 IESM edits items again, following the game's own index scheme:
-quantities change in place, a new item goes after the last entry of its group,
-and only a group's newest item can be removed, once nothing equips or uses it. On
-Galaxy these edits are **experimental**: the commit screen warns that the game may
-reject the save if its checksum covers the inventory. The automatic backup taken
-before every commit is the way back (Backups, newest, Restore). Everything else
-IESM writes (secret link, players, teams, save info, records, banks) lives outside
-this region.
-
-Recovery: if a save shows "corrupted", restore the **newest** backup first — the
-save carries an anti-rollback counter and older backups can be rejected.
+Restore and import also delete the secure value, so an older backup is accepted.
+Details in [NOTES.md](NOTES.md).
 
 ## Repo layout
 

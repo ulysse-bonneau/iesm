@@ -20,7 +20,7 @@ Cipher (see `pctool/iesave.py` for the port):
 1. Seed the state list: 3 rounds of `s ^= s >> 30; s = (i+1 + s*0x6C078965) & 0xFFFFFFFF`, then append constant `0x03DF95B3`.
 2. Run 4096 xorshift rounds to shuffle a 256-entry byte substitution table (indirect swaps: `swap(table[table[r1]], table[table[r2]])`).
 3. Keystream: for byte `i`, every 0x100 bytes recompute `ka = ODD_PRIMES[table[(i & 0xFF00) >> 8]]`; then `key = table[(ka*(i+1)) & 0xFF]`. `ODD_PRIMES` = odd primes 3..1621.
-4. XOR is symmetric: same routine encrypts and decrypts. Seed is kept unchanged on re-save; only the CRC is recomputed (over the re-encrypted body).
+4. XOR is symmetric: same routine encrypts and decrypts. Seed is kept unchanged on re-save; only the CRC is recomputed (over the re-encrypted body). Galaxy is the exception: its trailer must not change at all (see "Galaxy secure value" below).
 
 ## Decrypted layout (Galaxy)
 
@@ -61,8 +61,9 @@ Offsets from `IEGOGalaxyHelper.cs`:
       (sources: iegogalaxyeng.netlify.app, cia-3ds.com).
 - [ ] Name + size of the save file inside the 3DS save archive (Checkpoint dump layout).
       Fallback plan: enumerate archive root, pick the file whose decrypt yields magic `0x40F1`.
-- [ ] Verify the game accepts an in-place FS write + archive commit (CMAC is recomputed by
-      FS on commit; the anti-rollback secure value is not touched by editing file contents).
+- [x] In-place FS write + archive commit: FS recomputes the CMAC on commit, but Galaxy
+      also checks the 3DS secure value against the file's trailer (v0.16.1 below), so an
+      edit that changes the trailer is rejected. Deleting the secure value lifts the check.
 - [ ] Confirm on real hardware that link levels 1/2 unlock the expected Supernova content.
 
 ## SD Link / data download unlock (UnlockAllData)
@@ -173,3 +174,41 @@ never arms validation.
 - Names: JP names (shown as `?`) are not prefilled in the keyboard, an unchanged
   name is never rewritten (raw bytes compared), and a rewrite clears only the old
   name and its `00 88` tail, not the whole 32-byte field.
+
+
+## Galaxy secure value: the real "checksum" (v0.16.1)
+
+Reverse engineered from the Galaxy (Big Bang JP, `000400000010BA00`) ARM code;
+addresses are virtual addresses in `.code` (base 0x100000).
+
+- There is no inner checksum. The FE FF section header tags and FF FE footer tags
+  (u16 after the magic: 0x8F6A, 0x9F16, 0x8F5E, 0x9F12, 0xA382, 0x2F146, 0x2F14A)
+  are uninitialized stack bytes written with each section. The section readers check
+  only the magic, the id and the size, never the tag. The v0.15.5 to v0.16.0 theory
+  about a checksum pair at 0x8F6A/0x9F16 and its 0x8F62 enable flag was wrong.
+- Save (0x5CB5B0): after writing the file, the game calls 0x577FDC with the file's
+  8-byte trailer (CRC-32 of the encrypted body, then the seed) as a u64. That wrapper
+  calls FS SetThisSaveDataSecureValue (IPC 0x086E00C0, stub at 0x579FFC) with slot
+  0x1000 (SECUREVALUE_SLOT_SD).
+- Load (0x5CB39C): it reads the trailer and calls 0x578084, which calls FS
+  GetThisSaveDataSecureValue (IPC 0x086F0040, stub at 0x579FA4, slot 0x1000). The
+  load is accepted when no value is stored, or when the title runs from a game card,
+  or when the stored u64 equals the trailer. Otherwise the save is "corrupted".
+- So any edit that changes the CRC (that is, any edit) is rejected on digital copies,
+  and so is a restored backup, whose trailer is older than the stored value. This is
+  also why zeroing the tags (v0.15.6) "corrupted": it changed the CRC.
+
+Fix, in `codec.c` `ie_encode`/`galaxy_fix_checksum` and `pctool/iesave.py`:
+1. decrypt, edit, re-encrypt with the original seed and leave the trailer as it was;
+2. CRC-32 is affine over GF(2): flip bits in the 14 ignored tag bytes (0x8F6A/B,
+   0x9F16/7, 0x8F5E/F, 0x9F12/3, 0xA382/3, 0x2F146/7, 0x2F14A/B, 112 bits for 32
+   unknowns) so the CRC of the new body equals the original one. If no solution
+   exists the commit is refused.
+3. Belt and braces: after every commit and every restore/import, IESM deletes the
+   SD secure value (`FSUSER_ControlSecureSave(SECURESAVE_ACTION_DELETE, ...)` with
+   `SECUREVALUE_SLOT_SD << 32 | unique_id << 8`, as Checkpoint and Ariadne do). The
+   game writes a new one on its next save.
+
+Item records: group 1 is 12 bytes (u32 index, u32 item id, u8 qty +8, u8 +9,
+u16 +0xA); group 2 adds u8 equipped at +0xC. IESM wrote qty and the equipped count
+as u32, overwriting +9/+0xA and +0xD..+0xF; since v0.16.1 both are u8.

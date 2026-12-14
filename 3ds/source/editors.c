@@ -759,8 +759,9 @@ static void recompute_equipped(SaveCtx *ctx)
             for (int s = 0; s < 4; s++)
                 if (rd32(ctx, blk + g->p_equip_off + (u32)s * 4) == idx) count++;
         }
-        wr32(ctx, e + 12, count);
-        if (rd32(ctx, e + 8) < count) wr32(ctx, e + 8, count);
+        /* qty +8 and equipped +0xC are u8: the bytes after them are other fields */
+        ctx->plain[e + 12] = (u8)count;
+        if (ctx->plain[e + 8] < count) ctx->plain[e + 8] = (u8)count;
     }
 }
 
@@ -1420,7 +1421,7 @@ static bool item_add(SaveCtx *ctx, const ItemInfo *ii, int qty)
     memset(ctx->plain + e, 0, stride);
     wr32(ctx, e, (s32)(hi << 16 | ((u32)grp * 0x1000 + (u32)slot)));
     memcpy(ctx->plain + e + 4, &ii->id, 4);
-    if (grp != 2) wr32(ctx, e + 8, qty);
+    if (grp != 2) ctx->plain[e + 8] = (u8)qty;
     return true;
 }
 
@@ -1540,10 +1541,10 @@ static void inventory_items(SaveCtx *ctx, int sub)
                 r->grp = (u16)grp; r->si = (u16)i;
                 if (grp == 2) { r->qoff = 0; r->eoff = 0; r->qty = 0; r->eq = 0; }
                 else {
-                    memcpy(&r->qty, ctx->plain + e + 8, 4);
+                    r->qty = ctx->plain[e + 8];
                     r->qoff = e + 8;
                     r->eoff = (grp == 1) ? e + 12 : 0;
-                    if (grp == 1) memcpy(&r->eq, ctx->plain + e + 12, 4); else r->eq = 0;
+                    r->eq = (grp == 1) ? ctx->plain[e + 12] : 0;
                 }
             }
         }
@@ -1598,17 +1599,15 @@ static void inventory_items(SaveCtx *ctx, int sub)
             continue;
         }
 
-        s32 qty, eq = 0;
-        memcpy(&qty, ctx->plain + qty_offs[pick], 4);
-        if (eq_offs[pick]) memcpy(&eq, ctx->plain + eq_offs[pick], 4);
+        s32 qty = ctx->plain[qty_offs[pick]], eq = eq_offs[pick] ? ctx->plain[eq_offs[pick]] : 0;
         int lo = (eq > 0) ? eq : 0;
         int v;
         if (delta) {
             v = qty + delta;
             if (v < lo || v > 99) continue;
-            memcpy(ctx->plain + qty_offs[pick], &v, 4);
+            ctx->plain[qty_offs[pick]] = (u8)v;
         } else if (ui_number("Quantity", qty, lo, 99, &v)) {
-            memcpy(ctx->plain + qty_offs[pick], &v, 4);
+            ctx->plain[qty_offs[pick]] = (u8)v;
         }
     }
 }
@@ -1633,19 +1632,14 @@ static int batch_qty(SaveCtx *ctx, const u8 *subs, int nsubs, int qty)
             for (int s = 0; s < nsubs; s++)
                 if (ii->sub == subs[s]) { hit = true; break; }
             if (!hit) continue;
-            s32 cur;
-            memcpy(&cur, ctx->plain + e + 8, 4);
+            s32 cur = ctx->plain[e + 8];
             /* qty 0 with a live slot = consumed/not-owned: resurrecting these
              * corrupted a real save, so batches leave them alone */
             if (cur <= 0) continue;
             s32 v = qty;
-            if (grp) {
-                s32 eq;
-                memcpy(&eq, ctx->plain + e + 12, 4);
-                if (v < eq) v = eq;
-            }
+            if (grp && v < ctx->plain[e + 12]) v = ctx->plain[e + 12];
             if (v == cur) continue; /* count and write only real changes */
-            memcpy(ctx->plain + e + 8, &v, 4);
+            ctx->plain[e + 8] = (u8)v;
             changed++;
         }
     }
@@ -2332,7 +2326,7 @@ static int buf_item_qty(const GameDef *g, const u8 *p, u32 id)
         for (int i = 0; i < cnt; i++) {
             u32 v;
             memcpy(&v, p + base + (u32)i * stride + 4, 4);
-            if (v == id) return (grp == 2) ? 1 : b32(p, base + (u32)i * stride + 8);
+            if (v == id) return (grp == 2) ? 1 : p[base + (u32)i * stride + 8];
         }
     }
     return -1;
@@ -2349,7 +2343,7 @@ static void recap_items_side(SaveCtx *ctx, const u8 *a, const u8 *b, bool remove
             u32 id;
             memcpy(&id, a + base + (u32)i * stride + 4, 4);
             if (!id) continue;
-            int qa = (grp == 2) ? 1 : b32(a, base + (u32)i * stride + 8);
+            int qa = (grp == 2) ? 1 : a[base + (u32)i * stride + 8];
             int qb = buf_item_qty(g, b, id);
             const ItemInfo *ii = item_info(g, id);
             const char *nm = ii ? ii->name : "unknown item";
@@ -2493,16 +2487,9 @@ bool apply_changes(SaveCtx *ctx)
     const char *lines[64];
     for (int i = 0; i < rl_n; i++) lines[i] = rl[i];
     bool ok = false;
-    u32 inv_len = (g->g3_off + (u32)g->g3_n * 8 > g->g2_off + (u32)g->g2_n * 16
-                   ? g->g3_off + (u32)g->g3_n * 8 : g->g2_off + (u32)g->g2_n * 16) - g->g1_off;
-    bool galaxy_items = g->csum_flag && memcmp(old + g->g1_off, ctx->plain + g->g1_off, inv_len);
     if (ui_list("Commit? A = yes, B = cancel", lines, rl_n, 0) < 0) {
         logline("commit cancelled");
-    } else if (galaxy_items && !ui_dialog("commit anyway",
-                   "EXPERIMENTAL on Galaxy: item edits.\nThe game may reject the save if its\nchecksum covers the inventory.\n\nIESM backs up the save first. If the game\nsays the save is corrupted: IESM >\nBackups > newest > Restore.", true)) {
-        logline("galaxy item commit declined");
     } else {
-        if (galaxy_items) logline("galaxy item edits committed (experimental)");
         ui_header();
         printf("\n Backing up original save to SD...\n");
         if (!backup_save(ctx, NULL)) {

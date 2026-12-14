@@ -190,6 +190,8 @@ static bool restore_from_path(SaveCtx *ctx, const char *full)
                                                NULL, 0, NULL, 0));
     }
     if (ok) {
+        /* a backup's trailer is older than the stored secure value */
+        delete_secure_value(ctx);
         free(ctx->raw);
         free(ctx->plain);
         ctx->size = (u32)size;

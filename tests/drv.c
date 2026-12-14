@@ -1,4 +1,4 @@
-/* host-side test driver: apply the save cipher + CRC to a file */
+/* host-side test driver: encrypt a decrypted save (--galaxy: keep the trailer) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +21,8 @@ int main(int argc, char **argv)
         printf("%04X\n", ie_magic(head, seed));
         return 0;
     }
+    int galaxy = argc == 4 && !strcmp(argv[1], "--galaxy");
+    if (galaxy) argv++, argc--;
     if (argc != 3) return 2;
     FILE *in = fopen(argv[1], "rb");
     if (!in) return 2;
@@ -30,9 +32,7 @@ int main(int argc, char **argv)
     uint8_t *buf = malloc(size);
     if (fread(buf, 1, size, in) != (size_t)size) return 2;
     fclose(in);
-    ie_xor_body(buf, size);
-    uint32_t crc = ie_crc32(buf, size - 8);
-    memcpy(buf + size - 8, &crc, 4);
+    if (ie_encode(buf, size, galaxy) != 0) return 3;
     FILE *out = fopen(argv[2], "wb");
     fwrite(buf, 1, size, out);
     fclose(out);

@@ -5,6 +5,8 @@ Format ported from Tiniifan/InazumaElevenSaveEditor (see NOTES.md):
 - Level-5 XORShift stream cipher, seed = last 4 bytes (LE u32).
 - CRC-32 (zlib) of the encrypted body [0:-8], stored LE at [-8:-4].
 - Decrypted Galaxy save: u16 magic 0x40F1 at offset 4.
+- Galaxy stores the trailer as the 3DS secure value and rejects a save whose
+  trailer differs: edits keep it and fix the CRC through ignored tag bytes.
 - Secret link level: u8 at 0x90B4 (0..3). Chapter: u8 at 0x9F1C.
 """
 
@@ -71,9 +73,57 @@ def decrypt(raw):
     return _xor_body(raw)
 
 
-def encrypt(plain):
-    """Re-encrypt with the seed kept in the trailer, recompute CRC over encrypted body."""
+# Ignored tag bytes (header u16 of sections 1/2, footer u16 of F2, 1, 2, F3, F1):
+# the game's section readers check only the FFFE/FEFF magic, id and size.
+GALAXY_FREE = (0x8F6A, 0x8F6B, 0x9F16, 0x9F17, 0x8F5E, 0x8F5F,
+               0x9F12, 0x9F13, 0xA382, 0xA383, 0x2F146, 0x2F147, 0x2F14A, 0x2F14B)
+
+
+def galaxy_fix_checksum(enc):
+    """enc: encrypted Galaxy save (bytearray) whose trailer holds the ORIGINAL crc
+    and seed. Flips bits in GALAXY_FREE so crc32(enc[:-8]) equals that crc again.
+    Same bit order and elimination as codec.c, so both give identical bytes."""
+    n = len(enc) - 8
+    if n < GALAXY_FREE[-1] + 1:
+        raise ValueError("too small for a Galaxy save")
+    want = struct.unpack_from("<I", enc, n)[0]
+    base = zlib.crc32(bytes(enc[:n]))
+    if base == want:
+        return enc
+    # CRC is affine over GF(2): column j = crc change caused by flipping free bit j
+    rows = []  # (effect, set of (offset, bit)), kept sorted by descending effect
+    for p in GALAXY_FREE:
+        for b in range(8):
+            enc[p] ^= 1 << b
+            eff = zlib.crc32(bytes(enc[:n])) ^ base
+            enc[p] ^= 1 << b
+            combo = {(p, b)}
+            for reff, rcombo in rows:
+                if eff ^ reff < eff:
+                    eff ^= reff
+                    combo ^= rcombo
+            if eff:
+                rows.append((eff, combo))
+                rows.sort(key=lambda r: -r[0])
+    need, flips = base ^ want, set()
+    for reff, rcombo in rows:
+        if need ^ reff < need:
+            need ^= reff
+            flips ^= rcombo
+    if need:
+        raise ValueError("free bytes do not span the CRC space")
+    for p, b in flips:
+        enc[p] ^= 1 << b
+    assert zlib.crc32(bytes(enc[:n])) == want
+    return enc
+
+
+def encrypt(plain, galaxy=False):
+    """Re-encrypt with the seed kept in the trailer. Galaxy keeps the trailer's CRC
+    and fixes the body to match it; other games get a fresh CRC."""
     out = _xor_body(plain)
+    if galaxy:
+        return galaxy_fix_checksum(out)
     struct.pack_into("<I", out, len(out) - 8, zlib.crc32(bytes(out[:-8])))
     return out
 
@@ -118,7 +168,7 @@ def cmd_set_link(args):
         print("dry run, nothing written")
         return 0
     plain[LINK_OFFSET] = args.level
-    open(args.save_out, "wb").write(encrypt(plain))
+    open(args.save_out, "wb").write(encrypt(plain, galaxy=True))
     print(f"written: {args.save_out}")
     return 0
 
@@ -135,6 +185,19 @@ def cmd_selftest(args):
     assert dec[:-8] == plain[:-8], "decrypt(encrypt(x)) != x"
     assert encrypt(dec) == raw, "round-trip not byte-identical"
     assert check(raw) == (True, GALAXY_MAGIC), "check() broken"
+    # Galaxy: an edit keeps the trailer, the CRC validates, only tag bytes move
+    plain = bytearray(rng.randrange(256) for _ in range(0x2F154))
+    struct.pack_into("<H", plain, 4, GALAXY_MAGIC)
+    raw = encrypt(plain)
+    edited = decrypt(raw)
+    edited[0xA394 + 8] ^= 0x2A
+    out = encrypt(edited, galaxy=True)
+    assert out[-8:] == raw[-8:], "Galaxy trailer changed"
+    assert check(out) == (True, GALAXY_MAGIC), "Galaxy CRC fix broken"
+    back = decrypt(out)
+    assert back[0xA394 + 8] == edited[0xA394 + 8], "Galaxy edit lost"
+    assert all(i in GALAXY_FREE for i in range(len(back) - 8) if back[i] != edited[i]), \
+        "Galaxy fix touched bytes outside the tag bytes"
     print("selftest OK")
     return 0
 
